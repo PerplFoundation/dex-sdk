@@ -114,6 +114,10 @@ impl<P: Provider + Clone> SnapshotBuilder<P> {
 
     /// Sets the list of perpetual contract IDs to fetch the state for.
     ///
+    /// A contract on the list that the exchange has removed is left out of the
+    /// snapshot rather than failing it (on deployments that report their
+    /// listings, v1.1.7.4+); it is absent from [`Exchange::perpetuals`].
+    ///
     /// An empty list (the default, see [`Chain::perpetuals`]) means *every*
     /// perpetual listed on the exchange, discovered on-chain.
     pub fn with_perpetuals(mut self, perpetuals: Vec<types::PerpetualId>) -> Self {
@@ -185,6 +189,16 @@ impl<P: Provider + Clone> SnapshotBuilder<P> {
                     .probe_v2_state_getters(&self.instance, self.block_id, perp_id)
                     .await;
             }
+        } else if features.perpetual_discovery() {
+            // A configured list outlives its contracts: one the exchange has
+            // since removed reverts every per-contract getter, which would fail
+            // the whole snapshot over a stale entry. Keep to what is listed -
+            // exclusions are deliberately not applied, as a contract named
+            // explicitly is tracked regardless of them.
+            let listed =
+                discover_perpetuals(&self.instance, &self.provider, self.block_id, features, &[])
+                    .await?;
+            self.perpetuals.retain(|perp_id| listed.contains(perp_id));
         }
 
         // Global exchange parameters and state

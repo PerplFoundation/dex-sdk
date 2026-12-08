@@ -25,6 +25,7 @@ webpki-root-certs.workspace = true
 
 [dev-dependencies]
 alloy = { workspace = true, features = [
+  "json-rpc",
   "network",
   "node-bindings",
   "signer-local",

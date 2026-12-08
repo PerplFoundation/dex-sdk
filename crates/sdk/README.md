@@ -92,8 +92,10 @@ let trades = stream::trade(&chain, provider, raw).await?;
 `types::OrderRequest::builder` builds an order from decimals in human units -
 `65432.1`, not the fixed-point integer the contract stores. Its `build` step
 quantizes them against the perpetual's own price, lot and leverage precision,
-and rejects what the exchange would: a halted exchange, a paused perpetual,
-leverage above the cap, contradictory flags, builder attribution a deployed
+and rejects what the exchange would: a halted exchange, a perpetual that is
+not operational (paused, in any unwind stage, removed, or in a status this
+SDK does not know - see `state::PerpetualStatus`), leverage above the cap,
+contradictory flags, builder attribution a deployed
 contract cannot carry, and a value finer than the perpetual accepts - which the
 contract itself would silently truncate.
 
@@ -151,8 +153,9 @@ A change is one operation where a cancel and a re-post is two, at roughly half
 the gas. `build` rejects what the exchange would: an order that is not on the
 book (`DexError::OrderNotFound`), a change of a close order, a change of an
 expired order that does not set a new expiry, and a change that amends nothing
-at all. A cancel is deliberately *not* blocked by a halted exchange or a paused
-perpetual - getting out is not the same as getting in.
+at all. A cancel is deliberately *not* blocked by a halted exchange or a
+perpetual that is not operational - getting out is not the same as getting in,
+and the exchange lets a cancel through in every status.
 
 Both need a snapshot that tracks the perpetual's book, which
 `SnapshotBuilder` does by default.

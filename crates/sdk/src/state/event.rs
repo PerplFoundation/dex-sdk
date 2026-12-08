@@ -368,8 +368,10 @@ pub enum PerpetualEventType {
     /// Oracle price updated.
     OraclePriceUpdated(#[debug("{_0}")] UD64),
 
-    /// Perpetual contract paused/unpaused.
-    Paused(bool),
+    /// Operating status of the contract changed: paused or unpaused, moved
+    /// through an unwind stage, or removed. Only
+    /// [`perpetual::PerpetualStatus::Operational`] accepts orders.
+    StatusUpdated(perpetual::PerpetualStatus),
 
     /// Base (fee tier 0) taker fee updated.
     ///

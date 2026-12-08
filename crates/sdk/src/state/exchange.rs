@@ -39,6 +39,22 @@ struct RawContractAdded {
     maint_margin_frac_hdths: U256,
 }
 
+/// Raw settlement data, common to the four `PositionUnwound*` events: the V2
+/// variants add an informational residue, the `WithoutPayment` variants carry
+/// the amount owed in place of a payment and the resulting balance.
+struct RawPositionUnwound {
+    perp_id: U256,
+    account_id: U256,
+    /// The frozen mark the position is valued at; `pricePNS` on the event is
+    /// the entry price.
+    mark_price_pns: U256,
+    position_fmv_cns: alloy::primitives::I256,
+    /// `None` for an unwind without payment.
+    payment_cns: Option<U256>,
+    /// The account's balance after the payout, `None` when nothing was paid.
+    balance_cns: Option<U256>,
+}
+
 /// Raw taker fill data, common to the V1 and V2 `TakerOrderFilled*` events.
 struct RawTakerFill {
     collat_price_pns: U256,
@@ -692,27 +708,16 @@ impl Exchange {
                 })
                 .into_iter()
                 .collect(),
-            ExchangeEvents::ContractPaused(e) => {
-                // Bound before the `&mut self` borrow below; a first unpause
-                // anchors the contract's funding schedule to this grid.
-                let funding_interval = self.funding_interval_blocks as u64;
-                self.perpetual(e.perpId)
-                    .map(|perp| {
-                        perp.update_paused(instant, e.paused, funding_interval);
-                        StateEvents::perpetual(perp, PerpetualEventType::Paused(perp.is_paused()))
-                    })
-                    .into_iter()
-                    .collect()
-            },
+            ExchangeEvents::ContractPaused(e) => self.update_status(
+                instant,
+                e.perpId,
+                if e.paused { PerpetualStatus::Paused } else { PerpetualStatus::Operational },
+            ),
+            // The exchange deletes the contract (an unwound one with an empty
+            // book, so there is nothing of it left to drop here); it is kept
+            // so a client holding its id still finds it, as removed.
             ExchangeEvents::ContractRemoved(e) => {
-                let funding_interval = self.funding_interval_blocks as u64;
-                self.perpetual(e.perpId)
-                    .map(|perp| {
-                        perp.update_paused(instant, true, funding_interval);
-                        StateEvents::perpetual(perp, PerpetualEventType::Paused(perp.is_paused()))
-                    })
-                    .into_iter()
-                    .collect()
+                self.update_status(instant, e.perpId, PerpetualStatus::Removed)
             },
             ExchangeEvents::ContractVersionSet(e) => {
                 let version = ContractVersion::new(e.major.to(), e.minor.to(), e.patch.to());
@@ -1822,156 +1827,54 @@ impl Exchange {
                     vec![]
                 }
             },
-            ExchangeEvents::PositionUnwound(e) => {
-                if let Some((acc, perp)) = self.account_perpetual(e.accountId, e.perpId) {
-                    let pos = acc
-                        .positions_mut()
-                        .remove(&perp.id())
-                        .ok_or(DexError::PositionNotFound(acc.id(), perp.id()))?;
-                    acc.update_balance(instant, cc.from_unsigned(e.balanceCNS));
-                    chain!(
-                        Some(StateEvents::position(
-                            &pos,
-                            ctx,
-                            PositionEventType::Unwound {
-                                r#type: pos.r#type(),
-                                entry_price: pos.entry_price(),
-                                exit_price: perp.price_converter().from_unsigned(e.pricePNS),
-                                size: pos.size(),
-                                fair_market_value: cc.from_signed(e.positionFmvCNS),
-                                payment: cc.from_unsigned(e.paymentCNS),
-                            }
-                        )),
-                        Some(StateEvents::account(
-                            acc,
-                            ctx,
-                            AccountEventType::BalanceUpdated(acc.balance())
-                        )),
-                        if pos.r#type() == PositionType::Long {
-                            perp.update_open_interest(instant, pos.size(), UD64::ZERO);
-                            Some(StateEvents::perpetual(
-                                perp,
-                                PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
-                            ))
-                        } else {
-                            None
-                        },
-                    )
-                    .collect()
-                } else {
-                    vec![]
-                }
-            },
-            ExchangeEvents::PositionUnwoundV2(e) => {
-                // Position is being removed; residue field is informational only.
-                if let Some((acc, perp)) = self.account_perpetual(e.accountId, e.perpId) {
-                    let pos = acc
-                        .positions_mut()
-                        .remove(&perp.id())
-                        .ok_or(DexError::PositionNotFound(acc.id(), perp.id()))?;
-                    acc.update_balance(instant, cc.from_unsigned(e.balanceCNS));
-                    chain!(
-                        Some(StateEvents::position(
-                            &pos,
-                            ctx,
-                            PositionEventType::Unwound {
-                                r#type: pos.r#type(),
-                                entry_price: pos.entry_price(),
-                                exit_price: perp.price_converter().from_unsigned(e.pricePNS),
-                                size: pos.size(),
-                                fair_market_value: cc.from_signed(e.positionFmvCNS),
-                                payment: cc.from_unsigned(e.paymentCNS),
-                            }
-                        )),
-                        Some(StateEvents::account(
-                            acc,
-                            ctx,
-                            AccountEventType::BalanceUpdated(acc.balance())
-                        )),
-                        if pos.r#type() == PositionType::Long {
-                            perp.update_open_interest(instant, pos.size(), UD64::ZERO);
-                            Some(StateEvents::perpetual(
-                                perp,
-                                PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
-                            ))
-                        } else {
-                            None
-                        },
-                    )
-                    .collect()
-                } else {
-                    vec![]
-                }
-            },
-            ExchangeEvents::PositionUnwoundWithoutPayment(e) => {
-                if let Some((acc, perp)) = self.account_perpetual(e.accountId, e.perpId) {
-                    let pos = acc
-                        .positions_mut()
-                        .remove(&perp.id())
-                        .ok_or(DexError::PositionNotFound(acc.id(), perp.id()))?;
-                    chain!(
-                        Some(StateEvents::position(
-                            &pos,
-                            ctx,
-                            PositionEventType::Unwound {
-                                r#type: pos.r#type(),
-                                entry_price: pos.entry_price(),
-                                exit_price: perp.price_converter().from_unsigned(e.pricePNS),
-                                size: pos.size(),
-                                fair_market_value: cc.from_signed(e.positionFmvCNS),
-                                payment: UD128::ZERO,
-                            }
-                        )),
-                        if pos.r#type() == PositionType::Long {
-                            perp.update_open_interest(instant, pos.size(), UD64::ZERO);
-                            Some(StateEvents::perpetual(
-                                perp,
-                                PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
-                            ))
-                        } else {
-                            None
-                        },
-                    )
-                    .collect()
-                } else {
-                    vec![]
-                }
-            },
-            ExchangeEvents::PositionUnwoundWithoutPaymentV2(e) => {
-                // Position is being removed; residue field is informational only.
-                if let Some((acc, perp)) = self.account_perpetual(e.accountId, e.perpId) {
-                    let pos = acc
-                        .positions_mut()
-                        .remove(&perp.id())
-                        .ok_or(DexError::PositionNotFound(acc.id(), perp.id()))?;
-                    chain!(
-                        Some(StateEvents::position(
-                            &pos,
-                            ctx,
-                            PositionEventType::Unwound {
-                                r#type: pos.r#type(),
-                                entry_price: pos.entry_price(),
-                                exit_price: perp.price_converter().from_unsigned(e.pricePNS),
-                                size: pos.size(),
-                                fair_market_value: cc.from_signed(e.positionFmvCNS),
-                                payment: UD128::ZERO,
-                            }
-                        )),
-                        if pos.r#type() == PositionType::Long {
-                            perp.update_open_interest(instant, pos.size(), UD64::ZERO);
-                            Some(StateEvents::perpetual(
-                                perp,
-                                PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
-                            ))
-                        } else {
-                            None
-                        },
-                    )
-                    .collect()
-                } else {
-                    vec![]
-                }
-            },
+            ExchangeEvents::PositionUnwound(e) => self.apply_position_unwound(
+                instant,
+                ctx,
+                RawPositionUnwound {
+                    perp_id: e.perpId,
+                    account_id: e.accountId,
+                    mark_price_pns: e.markPricePNS,
+                    position_fmv_cns: e.positionFmvCNS,
+                    payment_cns: Some(e.paymentCNS),
+                    balance_cns: Some(e.balanceCNS),
+                },
+            )?,
+            ExchangeEvents::PositionUnwoundV2(e) => self.apply_position_unwound(
+                instant,
+                ctx,
+                RawPositionUnwound {
+                    perp_id: e.perpId,
+                    account_id: e.accountId,
+                    mark_price_pns: e.markPricePNS,
+                    position_fmv_cns: e.positionFmvCNS,
+                    payment_cns: Some(e.paymentCNS),
+                    balance_cns: Some(e.balanceCNS),
+                },
+            )?,
+            ExchangeEvents::PositionUnwoundWithoutPayment(e) => self.apply_position_unwound(
+                instant,
+                ctx,
+                RawPositionUnwound {
+                    perp_id: e.perpId,
+                    account_id: e.accountId,
+                    mark_price_pns: e.markPricePNS,
+                    position_fmv_cns: e.positionFmvCNS,
+                    payment_cns: None,
+                    balance_cns: None,
+                },
+            )?,
+            ExchangeEvents::PositionUnwoundWithoutPaymentV2(e) => self.apply_position_unwound(
+                instant,
+                ctx,
+                RawPositionUnwound {
+                    perp_id: e.perpId,
+                    account_id: e.accountId,
+                    mark_price_pns: e.markPricePNS,
+                    position_fmv_cns: e.positionFmvCNS,
+                    payment_cns: None,
+                    balance_cns: None,
+                },
+            )?,
             ExchangeEvents::PostOrderUnderMinimum(_) => self
                 .err_ctx(ctx, event)?
                 .map(|ctx| StateEvents::order_error(ctx, OrderErrorType::PostOrderUnderMinimum))
@@ -2076,14 +1979,50 @@ impl Exchange {
             ExchangeEvents::UnableToCancelOrder(_) => vec![],
             ExchangeEvents::UnityDescentThreshUpdated(_) => vec![],
             ExchangeEvents::UnspecifiedCollateral(_) => vec![],
-            ExchangeEvents::UnwindCompleted(_) => vec![],
+            // The unwind stages, as the exchange's `PerpStatusEnum` walks them.
+            // There is no event for the status itself, so each transition is
+            // read off the event that causes it; see `PerpetualStatus`.
+            //
+            // Completion settles every position, including those of accounts
+            // this client does not track, so the open interest is zeroed here
+            // rather than left to the per-position events.
+            ExchangeEvents::UnwindCompleted(e) => chain!(
+                self.update_status(instant, e.perpId, PerpetualStatus::Paused),
+                self.perpetual(e.perpId).map(|perp| {
+                    perp.clear_open_interest(instant);
+                    StateEvents::perpetual(
+                        perp,
+                        PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
+                    )
+                }),
+            )
+            .collect(),
+            // A signal to the operator that stage 3 may begin; the status is
+            // still `UnwindInitialized` until the first `unwindContract` call.
             ExchangeEvents::UnwindContractTrigger(_) => vec![],
-            ExchangeEvents::UnwindInitializationCleared(_) => vec![],
-            ExchangeEvents::UnwindInitialized(_) => vec![],
+            ExchangeEvents::UnwindInitializationCleared(e) => {
+                self.update_status(instant, e.perpId, PerpetualStatus::UnwindPrepared)
+            },
+            ExchangeEvents::UnwindInitialized(e) => {
+                self.update_status(instant, e.perpId, PerpetualStatus::UnwindInitialized)
+            },
             ExchangeEvents::UnwindInsufficientBalance(_) => vec![],
-            ExchangeEvents::UnwindIterationCompleted(_) => vec![],
-            ExchangeEvents::UnwindPrepared(_) => vec![],
-            ExchangeEvents::UnwindPreparationCleared(_) => vec![],
+            // `UnwindInitialized -> UnwindStarted` has no event of its own: the
+            // first `unwindContract` call makes the transition and reports either
+            // an iteration (positions left) or completion (none left, and the
+            // status is `Paused` again). So this is the only way `UnwindStarted`
+            // is observed, and it is not observed at all when one call unwinds
+            // everything.
+            ExchangeEvents::UnwindIterationCompleted(e) => {
+                self.update_status(instant, e.perpId, PerpetualStatus::UnwindStarted)
+            },
+            ExchangeEvents::UnwindPrepared(e) => {
+                self.update_status(instant, e.perpId, PerpetualStatus::UnwindPrepared)
+            },
+            ExchangeEvents::UnwindPreparationCleared(e) => {
+                self.update_status(instant, e.perpId, PerpetualStatus::Paused)
+            },
+            // A rejected funding/mark/pause attempt during the unwind: no change.
             ExchangeEvents::UnwindProcessInProgress(_) => vec![],
             ExchangeEvents::UpdateOracleFailed(_) => vec![],
             ExchangeEvents::Upgraded(_) => vec![],
@@ -2122,7 +2061,7 @@ impl Exchange {
             listing.perp_id.to(),
             name.to_string(),
             symbol.to_string(),
-            listing.status == 0, // PerpStatusEnum::Paused
+            PerpetualStatus::from_raw(listing.status),
             listing.price_decimals.to(),
             listing.lot_decimals.to(),
             listing.base_price_pns,
@@ -2133,6 +2072,90 @@ impl Exchange {
         let event = StateEvents::perpetual(&perp, PerpetualEventType::Added);
         self.perpetuals.insert(perp.id(), perp);
         event
+    }
+
+    /// Moves a contract to `status`, reporting the change if it is one.
+    fn update_status(
+        &mut self,
+        instant: types::StateInstant,
+        perp_id: U256,
+        status: PerpetualStatus,
+    ) -> Vec<StateEvents> {
+        // Bound before the `&mut self` borrow below; a first unpause anchors
+        // the contract's funding schedule to this grid.
+        let funding_interval = self.funding_interval_blocks as u64;
+        self.perpetual(perp_id)
+            .and_then(|perp| {
+                perp.update_status(instant, status, funding_interval)
+                    .then(|| {
+                        StateEvents::perpetual(perp, PerpetualEventType::StatusUpdated(status))
+                    })
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// Applies an unwind settlement, shared by the four `PositionUnwound*`
+    /// variants.
+    ///
+    /// The position and the open interest are the contract's, and need it
+    /// tracked; the balance is the account's exchange-wide one and is applied
+    /// whenever the account is tracked, exactly as a liquidation's is - a
+    /// client tracking an account but not every contract it holds positions
+    /// on would otherwise carry a stale balance after every settlement.
+    fn apply_position_unwound(
+        &mut self,
+        instant: types::StateInstant,
+        ctx: &mut Option<OrderContext>,
+        unwound: RawPositionUnwound,
+    ) -> Result<Vec<StateEvents>, DexError> {
+        let cc = self.collateral_converter;
+        Ok(chain!(
+            if let Some((acc, perp)) = self.account_perpetual(unwound.account_id, unwound.perp_id) {
+                let pos = acc
+                    .positions_mut()
+                    .remove(&perp.id())
+                    .ok_or(DexError::PositionNotFound(acc.id(), perp.id()))?;
+                chain!(
+                    Some(StateEvents::position(
+                        &pos,
+                        ctx,
+                        PositionEventType::Unwound {
+                            r#type: pos.r#type(),
+                            entry_price: pos.entry_price(),
+                            exit_price: perp
+                                .price_converter()
+                                .from_unsigned(unwound.mark_price_pns),
+                            size: pos.size(),
+                            fair_market_value: cc.from_signed(unwound.position_fmv_cns),
+                            payment: unwound
+                                .payment_cns
+                                .map_or(UD128::ZERO, |payment| cc.from_unsigned(payment)),
+                        }
+                    )),
+                    if pos.r#type() == PositionType::Long {
+                        perp.update_open_interest(instant, pos.size(), UD64::ZERO);
+                        Some(StateEvents::perpetual(
+                            perp,
+                            PerpetualEventType::OpenInterestUpdated(perp.open_interest()),
+                        ))
+                    } else {
+                        None
+                    },
+                )
+                .collect()
+            } else {
+                vec![]
+            },
+            match unwound.balance_cns {
+                Some(balance) => self.account(unwound.account_id).map(|acc| {
+                    acc.update_balance(instant, cc.from_unsigned(balance));
+                    StateEvents::account(acc, ctx, AccountEventType::BalanceUpdated(acc.balance()))
+                }),
+                None => None,
+            },
+        )
+        .collect())
     }
 
     /// Applies a maker fill, shared by the V1 and V2 event variants which

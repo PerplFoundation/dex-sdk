@@ -169,7 +169,7 @@ fn describe(fault: OrderRequestBuilderError, exchange: &Exchange) -> anyhow::Err
         OrderRequestBuilderError::ExchangeHalted => {
             anyhow::anyhow!("{}, no order can be placed", fault)
         },
-        OrderRequestBuilderError::PerpetualPaused(perp_id) => {
+        OrderRequestBuilderError::PerpetualNotOperational(perp_id, _) => {
             anyhow::anyhow!("{} ({}), no order can be placed", fault, symbol(exchange, *perp_id))
         },
         OrderRequestBuilderError::LeverageTooHigh { perp, .. } => {
