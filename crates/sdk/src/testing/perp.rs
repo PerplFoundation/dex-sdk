@@ -1,7 +1,7 @@
 use alloy::{
     network::Ethereum,
     primitives::{Address, I256, U256},
-    providers::PendingTransactionBuilder,
+    providers::{DynProvider, PendingTransactionBuilder},
 };
 use fastnum::UD64;
 
@@ -76,6 +76,81 @@ impl<'e> TestPerp<'e> {
             .await
             .unwrap();
         self
+    }
+
+    /// Pauses the perpetual as the Owner role; counterpart of
+    /// [`Self::unpause`]. Returns the block of the transition.
+    pub async fn pause(&self) -> u64 {
+        self.owner_tx(
+            self.exchange
+                .exchange
+                .setContractPaused(U256::from(self.id), true),
+        )
+        .await
+    }
+
+    /// Unwind stage 1: freezes the paused perpetual (`Paused ->
+    /// UnwindPrepared`). Returns the block of the transition.
+    pub async fn prepare_unwind(&self) -> u64 {
+        self.owner_tx(
+            self.exchange
+                .exchange
+                .prepareUnwindContract(U256::from(self.id)),
+        )
+        .await
+    }
+
+    /// Unwind stage 2: commits the sum of positive position fair market
+    /// values (`UnwindPrepared -> UnwindInitialized`). An overstated sum only
+    /// scales every payout down, so a test need not compute it exactly.
+    /// Returns the block of the transition.
+    pub async fn init_unwind(&self, sum_positive_fmv: U256) -> u64 {
+        self.owner_tx(
+            self.exchange
+                .exchange
+                .initUnwindContract(U256::from(self.id), sum_positive_fmv),
+        )
+        .await
+    }
+
+    /// Unwind stage 3: pays out and removes up to `max_positions` positions
+    /// (`UnwindInitialized -> UnwindStarted` on the first call; back to
+    /// `Paused` once none are left). With `allow_without_payment` a position
+    /// the balance cannot cover is removed unpaid instead of stopping the
+    /// iteration. Returns the block of the call.
+    pub async fn unwind(&self, max_positions: u64, allow_without_payment: bool) -> u64 {
+        self.owner_tx(self.exchange.exchange.unwindContractByOwner(
+            U256::from(self.id),
+            U256::from(max_positions),
+            allow_without_payment,
+        ))
+        .await
+    }
+
+    /// Removes the perpetual from the exchange, which requires it paused with
+    /// no positions and no orders left. Returns the block of the removal.
+    pub async fn remove(&self) -> u64 {
+        self.owner_tx(self.exchange.exchange.removeContract(U256::from(self.id)))
+            .await
+    }
+
+    /// Sends an Owner-role call and returns the block it was mined in.
+    async fn owner_tx<C: alloy::sol_types::SolCall>(
+        &self,
+        call: alloy::contract::SolCallBuilder<&DynProvider, C>,
+    ) -> u64 {
+        let receipt = call
+            .from(self.exchange.owner)
+            .gas(10_000_000)
+            .send()
+            .await
+            .map_err::<DexError, _>(|err| DexError::Provider(err.into()))
+            .unwrap()
+            .get_receipt()
+            .await
+            .unwrap();
+        assert!(receipt.status(), "{receipt:#?}");
+        receipt.block_number.unwrap()
     }
 
     pub async fn set_maintenance_margin(

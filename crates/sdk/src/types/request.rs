@@ -379,8 +379,8 @@ pub enum OrderRequestBuilderError {
     #[error("perpetual {0} is not tracked")]
     PerpetualNotTracked(PerpetualId),
 
-    #[error("perpetual {0} is paused")]
-    PerpetualPaused(PerpetualId),
+    #[error("perpetual {0} is not operational: {1}")]
+    PerpetualNotOperational(PerpetualId, state::PerpetualStatus),
 
     #[error(
         "{field} {value} carries more precision than perpetual's {decimals} decimal place(s) \
@@ -720,8 +720,14 @@ impl OrderRequestBuilder {
             if exchange.is_halted() {
                 return Err(OrderRequestBuilderError::ExchangeHalted);
             }
-            if perp.is_paused() {
-                return Err(OrderRequestBuilderError::PerpetualPaused(self.perp_id));
+            // Paused, in any unwind stage, removed, or in a status this SDK
+            // does not know: the contract refuses them all, and the last one
+            // is refused here because its rules are unknown
+            if !perp.is_operational() {
+                return Err(OrderRequestBuilderError::PerpetualNotOperational(
+                    self.perp_id,
+                    perp.status(),
+                ));
             }
         }
         // A post-only order never fills on entry, so there is nothing for
@@ -942,7 +948,7 @@ mod tests {
         num::Converter,
         state::{
             ContractFeatures, ContractVersion, Exchange, FeeSchedule, FeeScheduleKey,
-            FeeScheduleRegistry, Perpetual,
+            FeeScheduleRegistry, Perpetual, PerpetualStatus,
         },
     };
 
@@ -1151,15 +1157,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_order_on_a_halted_exchange_or_paused_perpetual() {
+    fn rejects_an_order_on_a_halted_exchange_or_a_perpetual_that_is_not_operational() {
         let halted = exchange_with(btc(), ContractFeatures::current(), true);
         assert!(matches!(builder().build(&halted), Err(OrderRequestBuilderError::ExchangeHalted)));
 
-        let paused = exchange_with(btc().with_paused(true), ContractFeatures::current(), false);
-        assert!(matches!(
-            builder().build(&paused),
-            Err(OrderRequestBuilderError::PerpetualPaused(PERP_ID))
-        ));
+        // Every status but Operational, the unknown one included: the contract
+        // refuses the first five, and nobody knows what the last one does
+        for status in [
+            PerpetualStatus::Paused,
+            PerpetualStatus::UnwindPrepared,
+            PerpetualStatus::UnwindInitialized,
+            PerpetualStatus::UnwindStarted,
+            PerpetualStatus::Removed,
+            PerpetualStatus::Unknown(5),
+        ] {
+            let closed =
+                exchange_with(btc().with_status(status), ContractFeatures::current(), false);
+            assert!(
+                matches!(
+                    builder().build(&closed),
+                    Err(OrderRequestBuilderError::PerpetualNotOperational(PERP_ID, s)) if s == status
+                ),
+                "{status}"
+            );
+        }
+        let open = exchange_with(
+            btc().with_status(PerpetualStatus::Operational),
+            ContractFeatures::current(),
+            false,
+        );
+        assert!(builder().build(&open).is_ok());
     }
 
     #[test]
@@ -1272,17 +1299,23 @@ mod tests {
         );
         assert!(OrderRequest::cancel(PERP_ID, oid(1)).build(&halted).is_ok());
 
-        let paused = exchange_with(
-            btc().with_ask(dec("101000"), dec("0.5")).with_paused(true),
-            ContractFeatures::current(),
-            false,
-        );
-        assert!(OrderRequest::cancel(PERP_ID, oid(1)).build(&paused).is_ok());
-        // ... while placing one still is
-        assert!(matches!(
-            builder().build(&paused),
-            Err(OrderRequestBuilderError::PerpetualPaused(PERP_ID))
-        ));
+        // ...nor by an unwind, where cancelling is the only thing left to do
+        // with a resting order
+        for status in [PerpetualStatus::Paused, PerpetualStatus::UnwindPrepared] {
+            let closed = exchange_with(
+                btc()
+                    .with_ask(dec("101000"), dec("0.5"))
+                    .with_status(status),
+                ContractFeatures::current(),
+                false,
+            );
+            assert!(OrderRequest::cancel(PERP_ID, oid(1)).build(&closed).is_ok(), "{status}");
+            // ... while placing one still is
+            assert!(matches!(
+                builder().build(&closed),
+                Err(OrderRequestBuilderError::PerpetualNotOperational(PERP_ID, _))
+            ));
+        }
     }
 
     #[test]

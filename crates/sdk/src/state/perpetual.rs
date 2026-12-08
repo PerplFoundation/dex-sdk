@@ -28,6 +28,82 @@ fn next_funding_event_block(block: u64, funding_interval: u64) -> u64 {
     block - (block % funding_interval) + funding_interval
 }
 
+/// Operating status of a perpetual contract.
+///
+/// The exchange's `PerpStatusEnum`, plus the two states it has no value for:
+/// a contract it has removed, and a value this SDK revision does not know.
+/// Only [`Self::Operational`] accepts orders and position changes; see
+/// [`Self::is_operational`]. The exchange reports no event for the status
+/// itself, so it is derived from the pause and unwind events that move it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PerpetualStatus {
+    /// Closed for trading: only cancellations go through; new orders,
+    /// collateral changes, liquidations and deleveraging are refused. Mark
+    /// price and funding keep updating. May reopen, or proceed into an
+    /// unwind.
+    Paused,
+    /// Unwind (delisting) stage 1: paused, and the mark price and funding
+    /// updates stop as well, so the settlement value of every position can be
+    /// computed from a stable state. Can no longer reopen directly; can still
+    /// be cleared back to [`Self::Paused`].
+    UnwindPrepared,
+    /// Unwind stage 2: the total settlement value is committed and the mark
+    /// price is final; positions are about to be paid out pro rata at it. Can
+    /// still be cleared back to [`Self::UnwindPrepared`].
+    UnwindInitialized,
+    /// Unwind stage 3: positions are being paid out and removed. Irreversible;
+    /// ends in [`Self::Paused`] with no positions left (orders stay on the
+    /// book until cancelled).
+    UnwindStarted,
+    /// Accepts orders and position changes.
+    Operational,
+    /// Removed from the exchange: its on-chain state is gone. The SDK keeps
+    /// the contract so a reference to it still answers, but nothing about it
+    /// changes any more.
+    Removed,
+    /// A status value this SDK revision does not know, carried as reported.
+    /// Never tradeable: the contract's rules for it are unknown.
+    Unknown(u8),
+}
+
+impl PerpetualStatus {
+    /// The status the exchange reports as a raw `PerpStatusEnum` value.
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Paused,
+            1 => Self::UnwindPrepared,
+            2 => Self::UnwindInitialized,
+            3 => Self::UnwindStarted,
+            4 => Self::Operational,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Whether the contract accepts orders and position changes. Anything
+    /// else - paused, unwinding, removed or unknown - refuses them, and the
+    /// [`crate::types::OrderRequestBuilder`] refuses to build them.
+    pub fn is_operational(self) -> bool { self == Self::Operational }
+
+    /// Whether the contract is in the unwind process, in any of its stages.
+    pub fn is_unwinding(self) -> bool {
+        matches!(self, Self::UnwindPrepared | Self::UnwindInitialized | Self::UnwindStarted)
+    }
+}
+
+impl std::fmt::Display for PerpetualStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Paused => write!(f, "paused"),
+            Self::UnwindPrepared => write!(f, "unwind prepared"),
+            Self::UnwindInitialized => write!(f, "unwind initialized"),
+            Self::UnwindStarted => write!(f, "unwind started"),
+            Self::Operational => write!(f, "operational"),
+            Self::Removed => write!(f, "removed"),
+            Self::Unknown(raw) => write!(f, "unknown status {raw}"),
+        }
+    }
+}
+
 /// Perpetual contract tradeable at the exchange.
 ///
 /// Provides the current state of contract parameters, market data and
@@ -39,7 +115,7 @@ pub struct Perpetual {
     id: types::PerpetualId,
     name: String,
     symbol: String,
-    is_paused: bool,
+    status: PerpetualStatus,
 
     price_converter: num::Converter,
     size_converter: num::Converter,
@@ -116,7 +192,7 @@ impl Perpetual {
             id,
             name: info.name.clone(),
             symbol: info.symbol.clone(),
-            is_paused: info.status == 0, // PerpetualStatus::Paused
+            status: PerpetualStatus::from_raw(info.status),
 
             price_converter,
             size_converter,
@@ -167,7 +243,7 @@ impl Perpetual {
         id: types::PerpetualId,
         name: String,
         symbol: String,
-        is_paused: bool,
+        status: PerpetualStatus,
         price_decimals: u8,
         size_decimals: u8,
         base_price: U256,
@@ -189,7 +265,7 @@ impl Perpetual {
             id,
             name,
             symbol,
-            is_paused,
+            status,
 
             price_converter,
             size_converter,
@@ -246,8 +322,18 @@ impl Perpetual {
     /// Symbol of the perpetual contract.
     pub fn symbol(&self) -> String { self.symbol.clone() }
 
-    /// Indicates if the perpetual contract is paused.
-    pub fn is_paused(&self) -> bool { self.is_paused }
+    /// Operating status of the perpetual contract.
+    pub fn status(&self) -> PerpetualStatus { self.status }
+
+    /// Whether the contract accepts orders and position changes. False while
+    /// paused, in any unwind stage, once removed, and for a status this SDK
+    /// does not know.
+    pub fn is_operational(&self) -> bool { self.status.is_operational() }
+
+    /// Whether the contract is merely paused: closed for trading, but neither
+    /// being unwound nor removed. Use [`Self::is_operational`] to decide
+    /// whether an order can go on - this is false in every unwind stage too.
+    pub fn is_paused(&self) -> bool { self.status == PerpetualStatus::Paused }
 
     /// Converter of prices between internal fixed-point and decimal
     /// representations.
@@ -532,21 +618,24 @@ impl Perpetual {
             .map_err(|err| DexError::OrderBook(self.id, err))
     }
 
-    pub(crate) fn update_paused(
+    /// Moves the contract to `status`; returns whether that changed it.
+    pub(crate) fn update_status(
         &mut self,
         instant: types::StateInstant,
-        paused: bool,
+        status: PerpetualStatus,
         funding_interval: u64,
-    ) {
-        self.is_paused = paused;
+    ) -> bool {
+        let changed = self.status != status;
+        self.status = status;
         self.instant = instant;
         // Funding start block is set on first unpausing. The anchor is the
         // first funding-grid block after the unpause, not the unpause block
         // itself - see `next_funding_event_block`.
-        if !paused && self.funding_start_block == 0 {
+        if status.is_operational() && self.funding_start_block == 0 {
             self.funding_start_block =
                 next_funding_event_block(instant.block_number(), funding_interval)
         }
+        changed
     }
 
     pub(crate) fn update_fee_schedule(
@@ -685,6 +774,13 @@ impl Perpetual {
         self.instant = instant;
     }
 
+    /// Every position is gone: a completed unwind settled them all, whether
+    /// or not this client tracked the accounts holding them.
+    pub(crate) fn clear_open_interest(&mut self, instant: types::StateInstant) {
+        self.open_interest = UD128::ZERO;
+        self.instant = instant;
+    }
+
     /// Create a minimal Perpetual for testing purposes.
     #[cfg(test)]
     pub(crate) fn for_testing(id: types::PerpetualId) -> Self { Self::testing(id) }
@@ -699,7 +795,7 @@ impl Perpetual {
             id,
             name: "TEST".to_string(),
             symbol: "TEST".to_string(),
-            is_paused: false,
+            status: PerpetualStatus::Operational,
             price_converter: num::Converter::new(0),
             size_converter: num::Converter::new(0),
             leverage_converter: num::Converter::new(2),
@@ -760,9 +856,17 @@ impl Perpetual {
         self
     }
 
-    pub fn with_paused(mut self, is_paused: bool) -> Self {
-        self.is_paused = is_paused;
+    pub fn with_status(mut self, status: PerpetualStatus) -> Self {
+        self.status = status;
         self
+    }
+
+    pub fn with_paused(self, is_paused: bool) -> Self {
+        self.with_status(if is_paused {
+            PerpetualStatus::Paused
+        } else {
+            PerpetualStatus::Operational
+        })
     }
 
     pub fn with_last_price(mut self, price: UD64) -> Self {
@@ -904,7 +1008,11 @@ impl std::fmt::Display for Perpetual {
             format_args!(
                 "{} {}",
                 format!("* Perp #{} {}", self.id, self.symbol).bold().cyan(),
-                if self.is_paused { "PAUSED ".bright_red() } else { Default::default() },
+                if self.is_operational() {
+                    Default::default()
+                } else {
+                    format!("{} ", self.status.to_string().to_uppercase()).bright_red()
+                },
             ),
             table,
         )?;
@@ -950,6 +1058,45 @@ mod tests {
     }
 
     #[test]
+    fn status_maps_the_contract_enum_and_keeps_what_it_does_not_know() {
+        assert_eq!(PerpetualStatus::from_raw(0), PerpetualStatus::Paused);
+        assert_eq!(PerpetualStatus::from_raw(1), PerpetualStatus::UnwindPrepared);
+        assert_eq!(PerpetualStatus::from_raw(2), PerpetualStatus::UnwindInitialized);
+        assert_eq!(PerpetualStatus::from_raw(3), PerpetualStatus::UnwindStarted);
+        assert_eq!(PerpetualStatus::from_raw(4), PerpetualStatus::Operational);
+        assert_eq!(PerpetualStatus::from_raw(5), PerpetualStatus::Unknown(5));
+        assert_eq!(PerpetualStatus::from_raw(255), PerpetualStatus::Unknown(255));
+
+        // Only Operational trades; the unwind stages are the three in between.
+        for raw in 0..=5u8 {
+            let status = PerpetualStatus::from_raw(raw);
+            assert_eq!(status.is_operational(), raw == 4, "{status}");
+            assert_eq!(status.is_unwinding(), (1..=3).contains(&raw), "{status}");
+        }
+        assert!(!PerpetualStatus::Removed.is_operational());
+        assert!(!PerpetualStatus::Removed.is_unwinding());
+    }
+
+    #[test]
+    fn update_status_reports_a_change_and_anchors_funding_only_on_operational() {
+        let mut perp = Perpetual::for_testing(1).with_status(PerpetualStatus::Paused);
+        assert!(perp.is_paused());
+        assert!(!perp.is_operational());
+
+        // The unwind stages are not an unpause: no funding anchor.
+        assert!(perp.update_status(at(100), PerpetualStatus::UnwindPrepared, INTERVAL));
+        assert!(!perp.is_paused(), "unwinding is not merely paused");
+        assert!(!perp.is_operational());
+        assert_eq!(perp.funding_start_block(), 0);
+        // Repeating the status is not a change.
+        assert!(!perp.update_status(at(101), PerpetualStatus::UnwindPrepared, INTERVAL));
+
+        assert!(perp.update_status(at(102), PerpetualStatus::Operational, INTERVAL));
+        assert!(perp.is_operational());
+        assert_eq!(perp.funding_start_block(), INTERVAL);
+    }
+
+    #[test]
     fn next_funding_event_block_tolerates_a_zero_interval() {
         assert_eq!(next_funding_event_block(1_234, 0), 1_234);
     }
@@ -962,7 +1109,7 @@ mod tests {
         // Activation part-way through an interval: the observed block is NOT
         // the anchor. Mirrors the mainnet listing at block 97,627,404, which
         // the contract anchored to 97,632,261.
-        perp.update_paused(at(97_627_404), false, INTERVAL);
+        perp.update_status(at(97_627_404), PerpetualStatus::Operational, INTERVAL);
 
         assert_eq!(perp.funding_start_block(), 97_632_261);
         assert_eq!(perp.funding_start_block() % INTERVAL, 0);
@@ -972,7 +1119,7 @@ mod tests {
     #[test]
     fn unpause_on_a_grid_block_anchors_to_the_following_interval() {
         let mut perp = Perpetual::for_testing(1);
-        perp.update_paused(at(INTERVAL), false, INTERVAL);
+        perp.update_status(at(INTERVAL), PerpetualStatus::Operational, INTERVAL);
         assert_eq!(perp.funding_start_block(), 2 * INTERVAL);
     }
 
@@ -983,23 +1130,23 @@ mod tests {
         // The listing batch unpauses and re-pauses in one transaction: the
         // contract is activated but not tradeable. The anchor is taken on the
         // unpause and must not move afterwards.
-        perp.update_paused(at(97_627_404), false, INTERVAL);
+        perp.update_status(at(97_627_404), PerpetualStatus::Operational, INTERVAL);
         let anchor = perp.funding_start_block();
         assert_eq!(anchor % INTERVAL, 0, "the preserved anchor must be a grid block");
-        perp.update_paused(at(97_627_404), true, INTERVAL);
+        perp.update_status(at(97_627_404), PerpetualStatus::Paused, INTERVAL);
 
         assert_eq!(perp.funding_start_block(), anchor);
         assert!(perp.is_paused());
 
         // A later unpause must not re-anchor either.
-        perp.update_paused(at(98_000_000), false, INTERVAL);
+        perp.update_status(at(98_000_000), PerpetualStatus::Operational, INTERVAL);
         assert_eq!(perp.funding_start_block(), anchor);
     }
 
     #[test]
     fn pause_never_sets_the_funding_anchor() {
         let mut perp = Perpetual::for_testing(1);
-        perp.update_paused(at(97_627_404), true, INTERVAL);
+        perp.update_status(at(97_627_404), PerpetualStatus::Paused, INTERVAL);
         assert_eq!(perp.funding_start_block(), 0);
     }
 

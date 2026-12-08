@@ -133,7 +133,12 @@ impl<E: Display, R: SolInterface> From<transports::RpcError<E>> for ProviderErro
                 if (resp.code == -32603) && (msg.contains("gas") || msg.contains("oog")) {
                     Self::OutOfGas
                 } else if ((resp.code == -32600 || resp.code == -32601 || resp.code == -32602)
-                    && (msg.contains("invalid") || msg.contains("not found")))
+                    && (msg.contains("invalid")
+                        || msg.contains("not found")
+                        // Anvil's answer for a block past its head
+                        // (`BlockOutOfRangeError: block height is 19 but
+                        // requested was 20`): not there yet, not a fault
+                        || msg.contains("outofrange")))
                     || (resp.code == -32603
                         && (msg.contains("block by number") || msg.contains("getting block")))
                 {
@@ -189,5 +194,42 @@ impl<R: SolInterface> From<Bytes> for RevertReason<R> {
             Ok(known) => Self::Known(known),
             Err(_) => Self::Generic(value.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy::{rpc::json_rpc::ErrorPayload, transports::TransportErrorKind};
+
+    use super::*;
+
+    fn error_resp(code: i64, message: &'static str) -> ProviderError<ExchangeErrors> {
+        transports::RpcError::<TransportErrorKind>::ErrorResp(ErrorPayload {
+            code,
+            message: message.into(),
+            data: None,
+        })
+        .into()
+    }
+
+    /// A block past the node's head is "not there yet", whichever way the node
+    /// phrases it: the event stream waits on these rather than failing.
+    #[test]
+    fn a_block_past_the_head_is_an_invalid_request_not_a_transport_fault() {
+        for message in [
+            "block not found",
+            "invalid block range",
+            // Anvil 1.8
+            "BlockOutOfRangeError: block height is 19 but requested was 20",
+        ] {
+            assert!(
+                matches!(error_resp(-32602, message), ProviderError::InvalidRequest(_)),
+                "{message}"
+            );
+        }
+        assert!(matches!(
+            error_resp(-32602, "something else entirely"),
+            ProviderError::Transport(_)
+        ));
     }
 }
