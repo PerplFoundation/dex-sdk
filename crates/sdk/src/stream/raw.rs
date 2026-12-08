@@ -103,9 +103,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy::{
-        providers::ProviderBuilder, rpc::client::RpcClient, transports::layers::RetryBackoffLayer,
-    };
     use futures::StreamExt;
 
     use super::*;
@@ -113,13 +110,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_stream_recent_blocks() {
-        let client = RpcClient::builder()
-            .layer(RetryBackoffLayer::new(10, 100, 200))
-            .connect("https://testnet-rpc.monad.xyz")
-            .await
-            .unwrap();
-        client.set_poll_interval(Duration::from_millis(100));
-        let provider = ProviderBuilder::new().connect_client(client);
+        let (_turn, provider) = crate::stream::public_rpc::provider().await;
 
         let testnet = Chain::testnet();
         let mut block_num = provider.get_block_number().await.unwrap() + 1;
